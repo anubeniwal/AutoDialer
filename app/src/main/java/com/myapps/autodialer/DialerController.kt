@@ -6,15 +6,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.CallLog
+import android.os.SystemClock
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.telecom.Call
+import android.telecom.CallAudioState
+import android.telecom.DisconnectCause
 import android.telecom.TelecomManager
-import android.telephony.PhoneStateListener
-import android.telephony.TelephonyCallback
-import android.telephony.TelephonyManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -31,14 +34,11 @@ import java.util.Locale
  */
 object DialerController {
     private const val CALL_START_TIMEOUT_MS = 25_000L
-    private const val CALL_LOG_DELAY_MS = 2_000L
 
     private lateinit var appContext: Context
     private lateinit var store: ContactStore
     private val handler = Handler(Looper.getMainLooper())
     private var initialized = false
-    private var listenerRegistered = false
-    private var phoneListenerRef: Any? = null // strong reference so it isn't garbage-collected
 
     // ---- State the screen shows ----
     val contacts = mutableStateListOf<Contact>()
@@ -57,10 +57,21 @@ object DialerController {
     var permissionsOk by mutableStateOf(false)
         private set
     var message by mutableStateOf<String?>(null)
+    var isDefaultDialer by mutableStateOf(false)
+        private set
+    var ringTimeoutSeconds by mutableIntStateOf(30)
+        private set
+    var totalRounds by mutableIntStateOf(1)
+        private set
+    var round by mutableIntStateOf(1)
+        private set
+    /** Contact to show the "likely blocked" prompt for. */
+    var blockedPromptId by mutableStateOf<Long?>(null)
 
-    private var callStartTime = 0L
-    private var sawOffhook = false
-    private var phoneState = TelephonyManager.CALL_STATE_IDLE
+    private var activeCall: Call? = null
+    private var dialedAt = 0L
+    private var connectedAt = 0L
+    private var timedOut = false
 
     fun init(context: Context) {
         if (initialized) return
@@ -71,6 +82,8 @@ object DialerController {
         }
         contacts.addAll(saved)
         delaySeconds = store.loadDelay()
+        ringTimeoutSeconds = store.loadRingTimeout()
+        totalRounds = store.loadRounds()
         initialized = true
     }
 
@@ -79,55 +92,85 @@ object DialerController {
 
     fun refreshPermissions() {
         permissionsOk = has(Manifest.permission.CALL_PHONE) && has(Manifest.permission.READ_PHONE_STATE)
-        if (permissionsOk) registerCallListener()
+        val telecom = appContext.getSystemService(TelecomManager::class.java)
+        isDefaultDialer = telecom?.defaultDialerPackage == appContext.packageName
     }
 
-    // ---- Detecting call start / end ----
-    private fun registerCallListener() {
-        if (listenerRegistered) return
-        val tm = appContext.getSystemService(TelephonyManager::class.java) ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
-                    override fun onCallStateChanged(state: Int) = onPhoneState(state)
-                }
-                tm.registerTelephonyCallback(appContext.mainExecutor, cb)
-                phoneListenerRef = cb
-            } else {
-                @Suppress("DEPRECATION")
-                val l = object : PhoneStateListener() {
-                    @Deprecated("Deprecated in Java")
-                    override fun onCallStateChanged(state: Int, phoneNumber: String?) = onPhoneState(state)
-                }
-                @Suppress("DEPRECATION")
-                tm.listen(l, PhoneStateListener.LISTEN_CALL_STATE)
-                phoneListenerRef = l
-            }
-            listenerRegistered = true
-        } catch (e: SecurityException) {
-            message = "Phone state permission missing"
+    private fun ready(): Boolean {
+        refreshPermissions()
+        message = when {
+            !permissionsOk -> "Please allow the Phone permissions first"
+            !isDefaultDialer -> "Please set Auto Dialer as your default phone app first"
+            else -> return true
         }
+        return false
     }
 
-    private fun onPhoneState(state: Int) {
-        phoneState = state
+    // ---- Following the call (reported by CallService) ----
+    fun onCallAdded(call: Call) {
         val id = currentCallId ?: return
+        if (activeCall != null || call.stateNow == Call.STATE_RINGING) return
+        val wanted = contacts.firstOrNull { it.id == id }?.number ?: return
+        val actual = call.details.handle?.schemeSpecificPart
+        if (actual != null &&
+            actual.filter(Char::isDigit).takeLast(7) != wanted.filter(Char::isDigit).takeLast(7)
+        ) return
+        activeCall = call
+        handler.removeCallbacks(watchdog)
+        onCallState(call, call.stateNow)
+    }
+
+    fun onCallState(call: Call, state: Int) {
+        if (call !== activeCall) return
         when (state) {
-            TelephonyManager.CALL_STATE_OFFHOOK -> {
-                sawOffhook = true
-                handler.removeCallbacks(watchdog)
+            Call.STATE_DIALING -> if (dialedAt == 0L) {
+                dialedAt = SystemClock.elapsedRealtime()
+                handler.postDelayed(ringTimeout, ringTimeoutSeconds * 1000L)
             }
-            TelephonyManager.CALL_STATE_IDLE -> if (sawOffhook) {
-                sawOffhook = false
-                // Give the phone a moment to write the call log entry
-                handler.postDelayed({ finishCall(id) }, CALL_LOG_DELAY_MS)
+            Call.STATE_ACTIVE -> if (connectedAt == 0L) {
+                connectedAt = SystemClock.elapsedRealtime()
+                handler.removeCallbacks(ringTimeout)
+                currentCallId?.let { id ->
+                    update(id) {
+                        if (it.status == CallStatus.CALLING) it.copy(status = CallStatus.ANSWERED, quickDrops = 0)
+                        else it.copy(quickDrops = 0)
+                    }
+                }
+                alertPickedUp()
             }
+            Call.STATE_DISCONNECTED -> finishCall(call)
         }
+    }
+
+    fun onCallRemoved(call: Call) = finishCall(call)
+
+    private val ringTimeout = Runnable {
+        if (connectedAt == 0L) {
+            timedOut = true
+            activeCall?.disconnect()
+        }
+    }
+
+    /** Speaker on, three beeps and a vibration. */
+    private fun alertPickedUp() {
+        CallHub.setRoute(CallAudioState.ROUTE_SPEAKER)
+        message = "Call picked up!"
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, ToneGenerator.MAX_VOLUME)
+            for (i in 0..2) handler.postDelayed({ tone.startTone(ToneGenerator.TONE_PROP_BEEP, 250) }, 300L + i * 500L)
+            handler.postDelayed({ tone.release() }, 2_500L)
+        } catch (e: RuntimeException) {
+            // Some phones refuse a tone during calls; the vibration and screen alert still happen.
+        }
+        @Suppress("DEPRECATION")
+        appContext.getSystemService(Vibrator::class.java)
+            ?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 400, 200, 400), -1))
     }
 
     // ---- Controls ----
     fun start() {
-        if (!permissionsOk) { message = "Please allow the Phone permissions first"; return }
+        if (!ready()) return
+        round = 1
         val next = findNextPending()
         if (next == null) {
             message = "No pending numbers. Add numbers or use \"Redial unanswered\"."
@@ -163,7 +206,7 @@ object DialerController {
     }
 
     fun callNow(id: Long) {
-        if (!permissionsOk) { message = "Please allow the Phone permissions first"; return }
+        if (!ready()) return
         if (currentCallId != null) { message = "Wait for the current call to finish"; return }
         val c = contacts.firstOrNull { it.id == id } ?: return
         cancelCountdown()
@@ -173,6 +216,16 @@ object DialerController {
     fun setDelay(seconds: Int) {
         delaySeconds = seconds.coerceIn(0, 120)
         store.saveDelay(delaySeconds)
+    }
+
+    fun setRingTimeout(seconds: Int) {
+        ringTimeoutSeconds = seconds.coerceIn(5, 60)
+        store.saveRingTimeout(ringTimeoutSeconds)
+    }
+
+    fun changeRounds(rounds: Int) {
+        totalRounds = rounds.coerceIn(1, 10)
+        store.saveRounds(totalRounds)
     }
 
     // ---- The calling loop ----
@@ -191,7 +244,11 @@ object DialerController {
 
     private fun scheduleNext() {
         handler.removeCallbacks(tick)
-        val next = findNextPending()
+        var next = findNextPending()
+        if (next == null && round < totalRounds && requeueUnanswered() > 0) {
+            round++
+            next = findNextPending()
+        }
         if (next == null) {
             isRunning = false
             isPaused = false
@@ -211,7 +268,7 @@ object DialerController {
             if (countdown > 0) { handler.postDelayed(this, 1000); return }
             countdown = 0
             // If the phone is busy (e.g. an incoming call), wait.
-            if (phoneState != TelephonyManager.CALL_STATE_IDLE) { handler.postDelayed(this, 1000); return }
+            if (CallHub.calls.isNotEmpty()) { handler.postDelayed(this, 1000); return }
             val next = contacts.firstOrNull { it.id == nextUpId }
             nextUpId = null
             if (next != null && next.status == CallStatus.PENDING) placeCall(next) else scheduleNext()
@@ -228,66 +285,79 @@ object DialerController {
 
     @SuppressLint("MissingPermission")
     private fun placeCall(c: Contact) {
-        if (!permissionsOk) { message = "Please allow the Phone permissions first"; stop(); return }
+        if (!ready()) { stop(); return }
         currentCallId = c.id
-        sawOffhook = false
-        callStartTime = System.currentTimeMillis()
-        update(c.id) { it.copy(status = CallStatus.CALLING, attempts = it.attempts + 1, lastCalled = callStartTime) }
+        activeCall = null
+        dialedAt = 0L
+        connectedAt = 0L
+        timedOut = false
+        update(c.id) { it.copy(status = CallStatus.CALLING, attempts = it.attempts + 1, lastCalled = System.currentTimeMillis()) }
 
         val uri = Uri.fromParts("tel", c.number, null)
         try {
-            val telecom = appContext.getSystemService(TelecomManager::class.java)
-            telecom.placeCall(uri, Bundle())
+            appContext.getSystemService(TelecomManager::class.java).placeCall(uri, Bundle())
         } catch (e: Exception) {
-            try {
-                appContext.startActivity(
-                    Intent(Intent.ACTION_CALL, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            } catch (e2: Exception) {
-                update(c.id) { it.copy(status = CallStatus.FAILED) }
-                currentCallId = null
-                message = "Could not call ${c.number}"
-                continueIfActive()
-                return
-            }
+            update(c.id) { it.copy(status = CallStatus.FAILED) }
+            currentCallId = null
+            message = "Could not call ${c.number}"
+            continueIfActive()
+            return
         }
         handler.postDelayed(watchdog, CALL_START_TIMEOUT_MS)
     }
 
-    private fun finishCall(id: Long) {
-        if (currentCallId != id) return
-        val duration = readLastCallDuration()
+    private fun finishCall(call: Call) {
+        if (call !== activeCall) return
+        val id = currentCallId ?: return
+        activeCall = null
+        handler.removeCallbacks(ringTimeout)
+        handler.removeCallbacks(watchdog)
+
+        val now = SystemClock.elapsedRealtime()
+        val end = when (call.details.disconnectCause?.code) {
+            DisconnectCause.LOCAL, DisconnectCause.CANCELED -> CallRules.End.LOCAL
+            DisconnectCause.BUSY -> CallRules.End.BUSY
+            DisconnectCause.ERROR, DisconnectCause.RESTRICTED -> CallRules.End.ERROR
+            else -> CallRules.End.OTHER
+        }
+        val outcome = CallRules.classify(
+            connected = connectedAt > 0,
+            timedOut = timedOut,
+            dialed = dialedAt > 0,
+            ringMillis = if (dialedAt > 0) now - dialedAt else 0L,
+            end = end
+        )
+        val result = CallStatus.valueOf(outcome.name)
         update(id) { c ->
-            val auto = when {
-                duration == null -> CallStatus.CALLED // no call-log permission
-                duration > 0 -> CallStatus.ANSWERED
-                else -> CallStatus.NO_ANSWER
-            }
-            // If you already marked a result during the call, keep yours.
             c.copy(
-                status = if (c.status == CallStatus.CALLING) auto else c.status,
-                durationSec = duration ?: c.durationSec
+                // If you already marked a result during the call, keep yours.
+                status = if (c.status == CallStatus.CALLING) result else c.status,
+                durationSec = if (connectedAt > 0) (now - connectedAt) / 1000 else c.durationSec,
+                quickDrops = when {
+                    outcome == CallRules.Outcome.LIKELY_BLOCKED -> c.quickDrops + 1
+                    connectedAt > 0 || timedOut -> 0
+                    else -> c.quickDrops
+                }
             )
         }
+        if (outcome == CallRules.Outcome.LIKELY_BLOCKED) blockedPromptId = id
         currentCallId = null
         continueIfActive()
     }
 
-    /** Returns talk time in seconds of our last outgoing call, or null if unknown. */
-    private fun readLastCallDuration(): Long? {
-        if (!has(Manifest.permission.READ_CALL_LOG)) return null
-        return try {
-            appContext.contentResolver.query(
-                CallLog.Calls.CONTENT_URI,
-                arrayOf(CallLog.Calls.DURATION),
-                "${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.TYPE} = ?",
-                arrayOf((callStartTime - 10_000).toString(), CallLog.Calls.OUTGOING_TYPE.toString()),
-                "${CallLog.Calls.DATE} DESC"
-            )?.use { cur -> if (cur.moveToFirst()) cur.getLong(0) else null }
-        } catch (e: Exception) {
-            null
+    private fun requeue(statuses: Set<CallStatus>): Int {
+        var n = 0
+        for (i in contacts.indices) {
+            if (contacts[i].status in statuses) { contacts[i] = contacts[i].copy(status = CallStatus.PENDING); n++ }
         }
+        save()
+        return n
     }
+
+    /** Numbers to try again in the next round. Answered, skipped and wrong numbers are left out. */
+    private fun requeueUnanswered() = requeue(
+        setOf(CallStatus.NO_ANSWER, CallStatus.BUSY, CallStatus.FAILED, CallStatus.CALLED, CallStatus.LIKELY_BLOCKED)
+    )
 
     // ---- Editing the list ----
     fun addEntries(entries: List<NumberParser.Entry>): Int {
@@ -316,19 +386,13 @@ object DialerController {
         if (wasNext) scheduleNext()
     }
 
-    fun redialUnanswered(): Int {
-        val redo = setOf(CallStatus.NO_ANSWER, CallStatus.BUSY, CallStatus.FAILED, CallStatus.CALL_BACK)
-        var n = 0
-        for (i in contacts.indices) {
-            if (contacts[i].status in redo) { contacts[i] = contacts[i].copy(status = CallStatus.PENDING); n++ }
-        }
-        save()
-        return n
-    }
+    fun redialUnanswered(): Int = requeue(
+        setOf(CallStatus.NO_ANSWER, CallStatus.BUSY, CallStatus.FAILED, CallStatus.CALL_BACK, CallStatus.LIKELY_BLOCKED)
+    )
 
     fun resetAll() {
         for (i in contacts.indices) {
-            if (contacts[i].id != currentCallId) contacts[i] = contacts[i].copy(status = CallStatus.PENDING)
+            if (contacts[i].id != currentCallId) contacts[i] = contacts[i].copy(status = CallStatus.PENDING, quickDrops = 0)
         }
         save()
     }

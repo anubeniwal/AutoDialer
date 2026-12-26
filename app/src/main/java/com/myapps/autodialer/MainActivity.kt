@@ -1,6 +1,10 @@
 package com.myapps.autodialer
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.role.RoleManager
+import android.os.Build
+import android.telecom.TelecomManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -71,9 +75,35 @@ class MainActivity : ComponentActivity() {
 
     private val neededPermissions = arrayOf(
         Manifest.permission.CALL_PHONE,
-        Manifest.permission.READ_PHONE_STATE,
-        Manifest.permission.READ_CALL_LOG
-    )
+        Manifest.permission.READ_PHONE_STATE
+    ) + if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
+
+    /** Number sent by another app ("dial this"), if any. */
+    private var dialRequest by mutableStateOf<String?>(null)
+
+    private val roleLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            DialerController.refreshPermissions()
+        }
+
+    private fun requestDefaultDialer() {
+        val intent = if (Build.VERSION.SDK_INT >= 29) {
+            getSystemService(RoleManager::class.java).createRequestRoleIntent(RoleManager.ROLE_DIALER)
+        } else {
+            Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+                .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+        }
+        roleLauncher.launch(intent)
+    }
+
+    private fun readDialIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_DIAL) dialRequest = intent.data?.schemeSpecificPart ?: ""
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readDialIntent(intent)
+    }
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -87,11 +117,15 @@ class MainActivity : ComponentActivity() {
         DialerController.refreshPermissions()
         if (!DialerController.permissionsOk) permissionLauncher.launch(neededPermissions)
 
+        readDialIntent(intent)
+
         setContent {
             val scheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
             MaterialTheme(colorScheme = scheme) {
                 AutoDialerScreen(
                     onRequestPermissions = { permissionLauncher.launch(neededPermissions) },
+                    onBecomeDialer = { requestDefaultDialer() },
+                    onDial = { dialRequest = "" },
                     onOpenSettings = {
                         startActivity(
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
@@ -99,6 +133,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 )
+                dialRequest?.let { DialDialog(it, onDismiss = { dialRequest = null }) }
             }
         }
     }
@@ -111,7 +146,12 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AutoDialerScreen(onRequestPermissions: () -> Unit, onOpenSettings: () -> Unit) {
+fun AutoDialerScreen(
+    onRequestPermissions: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onBecomeDialer: () -> Unit,
+    onDial: () -> Unit
+) {
     val c = DialerController
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
@@ -184,6 +224,9 @@ fun AutoDialerScreen(onRequestPermissions: () -> Unit, onOpenSettings: () -> Uni
                         Icon(Icons.Default.MoreVert, contentDescription = "More")
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Dial a number") }, onClick = {
+                            menuOpen = false; onDial()
+                        })
                         DropdownMenuItem(text = { Text("Redial unanswered") }, onClick = {
                             menuOpen = false
                             val n = c.redialUnanswered()
@@ -209,7 +252,7 @@ fun AutoDialerScreen(onRequestPermissions: () -> Unit, onOpenSettings: () -> Uni
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            item { ControlCard(onRequestPermissions, onOpenSettings) }
+            item { ControlCard(onRequestPermissions, onOpenSettings, onBecomeDialer) }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { showPaste = true }, modifier = Modifier.weight(1f)) { Text("Paste") }
@@ -243,6 +286,30 @@ fun AutoDialerScreen(onRequestPermissions: () -> Unit, onOpenSettings: () -> Uni
         }
     }
 
+    c.blockedPromptId?.let { id ->
+        c.contacts.firstOrNull { it.id == id }?.let { contact ->
+            AlertDialog(
+                onDismissRequest = { c.blockedPromptId = null },
+                title = { Text("Likely blocked") },
+                text = {
+                    Text(
+                        "The call to ${contact.displayName()} rang only briefly and was disconnected. " +
+                            "You may be blocked. The number could also be busy or unreachable."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { c.blockedPromptId = null }) { Text("Keep trying") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        c.setStatus(id, CallStatus.SKIPPED)
+                        c.blockedPromptId = null
+                    }) { Text("Stop calling it") }
+                }
+            )
+        }
+    }
+
     if (showPaste) PasteDialog(onDismiss = { showPaste = false })
 
     editingId?.let { id ->
@@ -267,7 +334,11 @@ fun AutoDialerScreen(onRequestPermissions: () -> Unit, onOpenSettings: () -> Uni
 }
 
 @Composable
-fun ControlCard(onRequestPermissions: () -> Unit, onOpenSettings: () -> Unit) {
+fun ControlCard(
+    onRequestPermissions: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onBecomeDialer: () -> Unit
+) {
     val c = DialerController
     val total = c.contacts.size
     val pending = c.contacts.count { it.status == CallStatus.PENDING }
@@ -285,6 +356,24 @@ fun ControlCard(onRequestPermissions: () -> Unit, onOpenSettings: () -> Unit) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("$total numbers • $pending pending • $answered answered", style = MaterialTheme.typography.titleSmall)
             Text(statusText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+            if (c.isRunning && c.totalRounds > 1) Text("Round ${c.round} of ${c.totalRounds}")
+
+            Text("Hang up if not answered after: ${c.ringTimeoutSeconds} sec")
+            Slider(
+                value = c.ringTimeoutSeconds.toFloat(),
+                onValueChange = { c.setRingTimeout(it.roundToInt()) },
+                valueRange = 5f..60f,
+                steps = 54
+            )
+
+            Text("Times to run the list: ${c.totalRounds}")
+            Slider(
+                value = c.totalRounds.toFloat(),
+                onValueChange = { c.changeRounds(it.roundToInt()) },
+                valueRange = 1f..10f,
+                steps = 8
+            )
 
             Text("Delay between calls: ${c.delaySeconds} sec")
             Slider(
@@ -308,6 +397,14 @@ fun ControlCard(onRequestPermissions: () -> Unit, onOpenSettings: () -> Unit) {
                 if (c.nextUpId != null) {
                     OutlinedButton(onClick = { c.skipNext() }, modifier = Modifier.weight(1f)) { Text("Skip") }
                 }
+            }
+
+            if (!c.isDefaultDialer) {
+                Text(
+                    "Auto Dialer must be your default phone app to know when a call is picked up.",
+                    color = MaterialTheme.colorScheme.error
+                )
+                Button(onClick = onBecomeDialer) { Text("Set as default phone app") }
             }
 
             if (!c.permissionsOk) {
@@ -340,6 +437,13 @@ fun ContactRow(contact: Contact, highlighted: Boolean, onClick: () -> Unit) {
                         "📝 ${contact.notes}",
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (contact.quickDrops > 0) {
+                    Text(
+                        "⚠ Likely blocked (dropped quickly ${contact.quickDrops}×)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
                 if (contact.attempts > 0) {
@@ -451,3 +555,29 @@ fun ContactDialog(contact: Contact, onDismiss: () -> Unit) {
 }
 
 fun formatDuration(sec: Long): String = "%d:%02d".format(sec / 60, sec % 60)
+
+@SuppressLint("MissingPermission")
+@Composable
+fun DialDialog(initial: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var number by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Dial a number") },
+        text = {
+            OutlinedTextField(value = number, onValueChange = { number = it }, singleLine = true)
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                try {
+                    context.getSystemService(TelecomManager::class.java)
+                        .placeCall(Uri.fromParts("tel", number.trim(), null), Bundle())
+                } catch (e: SecurityException) {
+                    DialerController.message = "Please allow the Phone permissions first"
+                }
+                onDismiss()
+            }, enabled = number.isNotBlank()) { Text("Call") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}

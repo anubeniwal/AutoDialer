@@ -15,7 +15,8 @@ enum class CallStatus(val label: String, val color: Long) {
     CALL_BACK("Call back", 0xFF00897B),
     WRONG_NUMBER("Wrong number", 0xFF6D4C41),
     SKIPPED("Skipped", 0xFF757575),
-    FAILED("Failed", 0xFFB71C1C)
+    FAILED("Failed", 0xFFB71C1C),
+    LIKELY_BLOCKED("Likely blocked", 0xFFAD1457)
 }
 
 data class Contact(
@@ -26,7 +27,8 @@ data class Contact(
     val notes: String = "",
     val attempts: Int = 0,
     val durationSec: Long = 0,
-    val lastCalled: Long = 0
+    val lastCalled: Long = 0,
+    val quickDrops: Int = 0 // quick disconnects in a row
 ) {
     fun displayName(): String = name.ifBlank { number }
 
@@ -39,6 +41,7 @@ data class Contact(
         put("attempts", attempts)
         put("durationSec", durationSec)
         put("lastCalled", lastCalled)
+        put("quickDrops", quickDrops)
     }
 
     companion object {
@@ -51,7 +54,8 @@ data class Contact(
             notes = o.optString("notes"),
             attempts = o.optInt("attempts"),
             durationSec = o.optLong("durationSec"),
-            lastCalled = o.optLong("lastCalled")
+            lastCalled = o.optLong("lastCalled"),
+            quickDrops = o.optInt("quickDrops")
         )
     }
 }
@@ -78,4 +82,10 @@ class ContactStore(context: Context) {
 
     fun loadDelay(): Int = prefs.getInt("delay", 5)
     fun saveDelay(seconds: Int) = prefs.edit().putInt("delay", seconds).apply()
+
+    fun loadRingTimeout(): Int = prefs.getInt("ringTimeout", 30)
+    fun saveRingTimeout(seconds: Int) = prefs.edit().putInt("ringTimeout", seconds).apply()
+
+    fun loadRounds(): Int = prefs.getInt("rounds", 1)
+    fun saveRounds(rounds: Int) = prefs.edit().putInt("rounds", rounds).apply()
 }
